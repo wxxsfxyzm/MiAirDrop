@@ -40,6 +40,18 @@ Requirements:
 Speed tip: a Mac that keeps scanning for Wi-Fi networks leaves the AirDrop channel for seconds at a time. Close
 the Wi-Fi pane in System Settings (it rescans every ~16 s while open) before large transfers.
 
+### WLAN driver switches
+
+Parameters of the WLAN driver in `/sys/module/qca_cld3_peach_v2/parameters/` (root; changes last until reboot):
+
+| Parameter | Default | Effect |
+| --- | --- | --- |
+| `wonder_ast_override` | `Y` | Sends AirDrop frames to a peer through that peer's entry in the Wi-Fi hardware's address table, instead of the AirDrop interface's own. The firmware then sends them with the peer's settings, and the acknowledgements the phone sends while receiving get through faster. Takes effect immediately. `N` restores the behaviour of 2026.12.06.5 and earlier. |
+| `wonder_ast_overrides` | — | Read-only: number of frames sent that way. |
+| `wonder_rate_adaptation` | `N` | Experimental. `Y`: the Wi-Fi firmware picks the transmit rate for each peer (up to VHT MCS 9) instead of the fixed VHT MCS 9. Takes effect the next time AirDrop starts: turn the Xiaomi Share tile off and on again. In tests it was not faster at the distances tried. |
+
+Example: `su -c 'echo N > /sys/module/qca_cld3_peach_v2/parameters/wonder_ast_override'`
+
 The module does not load on a different kernel version. If the WLAN driver fails to load, the stock
 driver is reloaded and the module disables itself. If a boot with the candidate firmware fails, the
 next boot uses the stock firmware.

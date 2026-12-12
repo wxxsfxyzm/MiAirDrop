@@ -15,7 +15,7 @@ enum wondertap_state {
 #define WONDER_INIT_RETRY_WAIT 400
 
 /* Maximum MCS index supported. */
-#define WONDERTAP_RA_MAX_MCS 7
+#define WONDERTAP_RA_MAX_MCS 9
 /* Maximum number of spatial streams supported. */
 #define WONDERTAP_RA_MAX_NSS 2
 /* Maximum operational bandwidth for rate selection. */

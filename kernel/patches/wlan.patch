@@ -247,7 +247,7 @@ index ab4c7de81dabc0ebe0ec5fd62c18453415d3a404..0885f366f93f139aefef82fffe468ae4
  
  	dp_vdev_peer_stats_update_protocol_cnt(vdev, nbuf, NULL, 0, 1);
 diff --git a/qca-wifi-host-cmn/dp/wifi3.0/be/dp_be_tx.c b/qca-wifi-host-cmn/dp/wifi3.0/be/dp_be_tx.c
-index c7c33b1217015ddcc5620818d5db9e4d0d60a505..1d1557d5a118d38022f63effecfffb26d1ff5061 100644
+index c7c33b1217015ddcc5620818d5db9e4d0d60a505..fa64763dd5e6ec3fc548141727a32564bc5695a3 100644
 --- a/qca-wifi-host-cmn/dp/wifi3.0/be/dp_be_tx.c
 +++ b/qca-wifi-host-cmn/dp/wifi3.0/be/dp_be_tx.c
 @@ -331,6 +331,11 @@ void dp_tx_comp_fw_reinject_war(uint8_t *tx_status)
@@ -285,7 +285,73 @@ index c7c33b1217015ddcc5620818d5db9e4d0d60a505..1d1557d5a118d38022f63effecfffb26
  		bank_config->index_lookup_enable = 1;
  		bank_config->mcast_pkt_ctrl = HAL_TX_MCAST_CTRL_MEC_NOTIFY;
  		bank_config->addrx_en = 0;
-@@ -2620,6 +2632,9 @@ more_data:
+@@ -1758,6 +1770,53 @@ static inline void dp_tx_print_bank_profile_config(struct dp_soc_be *be_soc,
+ 		be_soc->bank_profiles[bank_id].bank_config.mcast_pkt_ctrl);
+ }
+ 
++#ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
++/*
++ * MiAirDrop: send a raw unicast data frame through the AST entry of the
++ * registered remote peer it is addressed to, instead of the passthrough
++ * vdev's own (self) entry. The firmware then queues it for that peer, with
++ * its rate adaptation and block-ack session (as pt_remote_ast_override in
++ * houji-airdrop); through the self entry it goes out at the vdev rate one
++ * MPDU at a time. On by default; also speeds up receiving, since the ACKs
++ * and responses to the peer go this way too.
++ */
++static bool wonder_ast_override = true;
++module_param(wonder_ast_override, bool, 0644);
++MODULE_PARM_DESC(wonder_ast_override, "Send Wonder raw unicast data via the remote peer AST entry");
++static unsigned int wonder_ast_overrides;
++module_param(wonder_ast_overrides, uint, 0444);
++MODULE_PARM_DESC(wonder_ast_overrides, "Wonder raw frames sent via a remote peer AST entry");
++
++static void dp_tx_passthru_peer_ast(struct dp_soc *soc, struct dp_vdev *vdev,
++				    struct dp_tx_desc_s *tx_desc,
++				    uint16_t *ast_idx, uint16_t *ast_hash)
++{
++	qdf_nbuf_t nbuf = tx_desc->nbuf;
++	struct dp_peer *peer;
++	uint8_t *wh;
++
++	if (!nbuf || qdf_nbuf_len(nbuf) < 24)
++		return;
++	wh = qdf_nbuf_data(nbuf);
++	/* data frames only, unicast receiver (addr1) */
++	if ((wh[0] & 0x0c) != 0x08 || (wh[4] & 1))
++		return;
++	peer = dp_peer_find_hash_find(soc, wh + 4, 0, vdev->vdev_id, DP_MOD_ID_TX);
++	if (!peer)
++		return;
++	if (peer->peer_id != HTT_INVALID_PEER &&
++	    qdf_mem_cmp(peer->mac_addr.raw, vdev->mac_addr.raw, QDF_MAC_ADDR_SIZE)) {
++		*ast_idx = peer->ast_idx;
++		*ast_hash = peer->ast_hash;
++		if (wonder_ast_overrides++ < 3)
++			pr_info("Wonder TX via peer "QDF_MAC_ADDR_FMT" AST %u hash %u, self %u\n",
++				QDF_MAC_ADDR_REF(peer->mac_addr.raw), peer->ast_idx,
++				peer->ast_hash, vdev->bss_ast_idx);
++	}
++	dp_peer_unref_delete(peer, DP_MOD_ID_TX);
++}
++#endif
++
+ QDF_STATUS
+ dp_tx_hw_enqueue_be(struct dp_soc *soc, struct dp_vdev *vdev,
+ 		    struct dp_tx_desc_s *tx_desc, uint16_t fw_metadata,
+@@ -1810,6 +1869,11 @@ dp_tx_hw_enqueue_be(struct dp_soc *soc, struct dp_vdev *vdev,
+ 					     &ast_idx, &ast_hash);
+ 	}
+ 
++#ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
++	if (READ_ONCE(wonder_ast_override) && !tx_exc_metadata &&
++	    vdev->opmode == wlan_op_mode_passthrough)
++		dp_tx_passthru_peer_ast(soc, vdev, tx_desc, &ast_idx, &ast_hash);
++#endif
+ 	hal_tx_desc_cached = (void *)cached_desc;
+ 
+ 	if (dp_sawf_tag_valid_get(tx_desc->nbuf)) {
+@@ -2620,6 +2684,9 @@ more_data:
  		} else {
  			tx_desc->tx_status =
  				hal_tx_comp_get_tx_status(tx_comp_hal_desc);
@@ -4975,10 +5041,10 @@ index 2845e9103c862e1cae20826bc0f1300a5823e7ac..3057af8213869eae085ec294179001d8
   * @dev: pointer to network device
 diff --git a/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c b/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..97283059fdd0458c7726cd466d3755619d23ad0c
+index 0000000000000000000000000000000000000000..c4007f232c186340d4d9173abd29a7d2c4d18902
 --- /dev/null
 +++ b/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
-@@ -0,0 +1,1731 @@
+@@ -0,0 +1,1785 @@
 +// SPDX-License-Identifier: ISC
 +/*
 + * Copyright (c) 2026 The Mosey Xiaomi project contributors.
@@ -5071,6 +5137,7 @@ index 0000000000000000000000000000000000000000..97283059fdd0458c7726cd466d375561
 +	wait_queue_head_t ops_waitq;
 +	struct mutex control_lock;
 +	struct wt_rate_cache rate_mask;
++	bool rate_adaptation;
 +	u8 peer_gi;
 +	bool rate_cache_ready;
 +	bool filter_active;
@@ -5721,6 +5788,48 @@ index 0000000000000000000000000000000000000000..97283059fdd0458c7726cd466d375561
 +	return 0;
 +}
 +
++/*
++ * MiAirDrop: rate adaptation mode is experimental. With it off (default) start
++ * keeps the fixed vdev rate even when the consumer asks for rate adaptation.
++ * Read at each wondertap start.
++ */
++static bool wonder_rate_adaptation;
++module_param(wonder_rate_adaptation, bool, 0644);
++MODULE_PARM_DESC(wonder_rate_adaptation, "Wonder: let the firmware adapt the rate per peer instead of a fixed vdev rate");
++
++/*
++ * Xiaomi __wlan_hdd_start_wondertap_intf with rate_adaptation_enable: the rate
++ * mask is cached (g_wt_ctx+0x3b1, __wlan_hdd_wondertap_set_tx_rate_mask) and
++ * no fixed vdev rate is set, so the firmware adapts the rate per peer; peer
++ * setup takes NSS and max MCS from this cache.
++ */
++static int hdd_wondertap_cache_rate_mask(struct hdd_wondertap_instance *instance,
++					 const struct wondertap_tx_rate_mask_params *mask,
++					 u32 gi_param)
++{
++	struct wt_rate_mask input;
++	struct wt_rate_cache encoded;
++	u8 gi;
++	int ret;
++
++	if (!instance || !mask)
++		return -EINVAL;
++	input = (struct wt_rate_mask) { .preamble = mask->max_preamble,
++		.bandwidth = mask->max_bw, .nss = mask->max_nss, .mcs = mask->max_mcs };
++	ret = wt_rate_mask_encode(&input, &encoded);
++	if (ret)
++		return ret;
++	if (wt_peer_gi_encode(gi_param, &gi))
++		gi = 0;
++	instance->rate_mask = encoded;
++	instance->peer_gi = gi;
++	instance->rate_cache_ready = true;
++	instance->rate_adaptation = true;
++	hdd_info("wondertap rate adaptation: mode %u width %u nss %u max mcs %u",
++		 encoded.phy_mode, encoded.phy_width, encoded.nss, encoded.mcs);
++	return 0;
++}
++
 +static int
 +hdd_wondertap_map_bandwidth(enum wondertap_rate_bw bandwidth,
 +			    enum phy_ch_width *ch_width)
@@ -5820,9 +5929,10 @@ index 0000000000000000000000000000000000000000..97283059fdd0458c7726cd466d375561
 +	if (!handle || !params || !is_valid_ether_addr(params->mac_addr))
 +		return -EINVAL;
 +
-+	if (params->rate_adaptation_enable || params->amsdu_enable ||
-+	    params->ampdu_enable)
-+		return -EOPNOTSUPP;
++	/* Xiaomi wlan_hdd_wondertap_init accepts these and only logs them; rate
++	 * adaptation is handled in start (no fixed vdev rate). */
++	hdd_debug("wondertap init ra %u ampdu %u amsdu %u", params->rate_adaptation_enable,
++		  params->ampdu_enable, params->amsdu_enable);
 +	*handle = NULL;
 +	ret = hdd_wondertap_provider_op_begin(&provider, false);
 +	if (ret)
@@ -5930,9 +6040,16 @@ index 0000000000000000000000000000000000000000..97283059fdd0458c7726cd466d375561
 +			      params->mgmt_retry_limit,
 +			      WMI_VDEV_CUSTOM_SW_RETRY_TYPE_NONAGGR);
 +
-+	ret = hdd_wondertap_apply_and_cache_rate(instance, adapter, &params->tx_rate);
-+	if (ret)
-+		goto destroy_intf;
++	if (params->rate_adaptation_enable && READ_ONCE(wonder_rate_adaptation)) {
++		ret = hdd_wondertap_cache_rate_mask(instance, &params->tx_rate_mask,
++						    params->tx_rate.gi);
++		if (ret)
++			goto destroy_intf;
++	} else {
++		ret = hdd_wondertap_apply_and_cache_rate(instance, adapter, &params->tx_rate);
++		if (ret)
++			goto destroy_intf;
++	}
 +
 +	ret = hdd_wondertap_peer_open(instance, adapter);
 +	if (ret)
@@ -6175,11 +6292,14 @@ index 0000000000000000000000000000000000000000..97283059fdd0458c7726cd466d375561
 +	}
 +	/* Xiaomi: 0x1f02 = STA coexist, dynamic freq, fixed rate, mgmt/data
 +	 * retry limits, frame filter; NSS-1 at bit 15; firmware hopping (cap
-+	 * BIT(0)) adds 0x2000. Its rate adaptation/A-MPDU bits (cap BIT(1))
-+	 * are not reported: init here does not implement those modes. */
++	 * BIT(0)) adds 0x2000, rate adaptation/A-MPDU (cap BIT(1)) 0x81. */
 +	result.raw_bits = 0x1f02 | nss << 15;
 +	if (provider->hdd_ctx->passthru_caps & BIT(0))
 +		result.raw_bits |= 0x2000;
++	/* Xiaomi: firmware service 506 (passthrough rate adaptation/A-MPDU)
++	 * adds 0x81; start then leaves the rate to the firmware per peer. */
++	if (provider->hdd_ctx->passthru_caps & BIT(1))
++		result.raw_bits |= 0x81;
 +	result.maximum_channel_switch_time_us = 50000;
 +	*capability = result;
 +end_op:
