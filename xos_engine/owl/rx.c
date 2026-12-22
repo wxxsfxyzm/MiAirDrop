@@ -352,6 +352,7 @@ int awdl_valid_llc_header(const struct buf *frame) {
 
 int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_addr *src,
                  const struct ether_addr *dst, struct awdl_state *state) {
+	struct llc_hdr llc;
 	uint16_t ether_type;
 	int offset = 0;
 
@@ -360,6 +361,16 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
 
 	if (awdl_peer_get(state->peers.peers, src, NULL) != PEERS_OK)
 		return RX_IGNORE_PEER;
+
+	/* MiAirDrop: macOS puts a second LLC/SNAP header before the AWDL one of some
+	 * UDP packets, all those over 1500 bytes among them: OUI 0 and, in place of a
+	 * protocol, the length of what follows. */
+	if (llc_parse(frame, &llc) == RX_OK && llc.dsap == 0xaa && llc.ssap == 0xaa && llc.control == 0x03 &&
+	    !llc.oui.byte[0] && !llc.oui.byte[1] && !llc.oui.byte[2] &&
+	    llc.pid < 0x0600 && llc.pid <= buf_len(frame) - (int) sizeof(struct llc_hdr)) {
+		buf_strip(frame, sizeof(struct llc_hdr));
+		buf_take(frame, buf_len(frame) - llc.pid); /* the FCS, outside an A-MSDU */
+	}
 
 	if (!awdl_valid_llc_header(frame))
 		return RX_UNEXPECTED_FORMAT;
